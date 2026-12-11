@@ -49,6 +49,16 @@ USER_AGENT = (
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(SCRIPT_DIR, "ptt_seen.json")
 
+# Runtime status for health check & 429 cooldown
+RUNTIME_STATUS = {
+    "started_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    "last_check": "never",
+    "last_posts_count": 0,
+    "last_discord_status": "idle",
+    "discord_cooldown_until": 0.0,
+}
+PROCESS_SEEDED = False
+
 
 def log(message):
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -146,22 +156,79 @@ def save_state(state):
     os.replace(tmp_path, STATE_PATH)
 
 
-def send_discord(webhook_url, text):
+def _parse_retry_after(exc, body_text):
+    header_val = None
+    if getattr(exc, "headers", None):
+        header_val = exc.headers.get("Retry-After") or exc.headers.get("X-RateLimit-Reset-After")
+    if header_val:
+        try:
+            return float(header_val)
+        except ValueError:
+            pass
+    try:
+        parsed = json.loads(body_text)
+        if isinstance(parsed, dict) and "retry_after" in parsed:
+            return float(parsed["retry_after"])
+    except Exception:
+        pass
+    return None
+
+
+def send_discord(webhook_url, text, max_retries=3):
     if not webhook_url:
         return True, ""
+
+    now = time.time()
+    cooldown_until = RUNTIME_STATUS["discord_cooldown_until"]
+    if now < cooldown_until:
+        remain = int(cooldown_until - now)
+        msg = "Discord 限流冷卻中，略過發送（剩餘 %d 秒）" % remain
+        RUNTIME_STATUS["last_discord_status"] = msg
+        return False, msg
+
     payload = {"content": text}
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        webhook_url,
-        data=data,
-        headers={"Content-Type": "application/json", "User-Agent": "PTT-Notifier/1.0"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as res:
-            return True, ""
-    except Exception as exc:
-        return False, "Discord 發送失敗: %s" % exc
+
+    for attempt in range(1, max_retries + 1):
+        req = urllib.request.Request(
+            webhook_url,
+            data=data,
+            headers={"Content-Type": "application/json", "User-Agent": "PTT-Notifier/1.0"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as res:
+                RUNTIME_STATUS["last_discord_status"] = "ok (%s)" % datetime.datetime.now().strftime("%H:%M:%S")
+                return True, ""
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            if exc.code == 429:
+                retry_after = _parse_retry_after(exc, body)
+                is_cf_block = "1015" in body or "cloudflare" in body.lower() or (retry_after is not None and retry_after > 30)
+                if not is_cf_block and retry_after is not None and attempt < max_retries:
+                    wait_sec = min(max(retry_after, 1.0) + 0.5, 30.0)
+                    log("Discord 429 限流，等待 %.1f 秒後重試 (%d/%d)..." % (wait_sec, attempt, max_retries))
+                    time.sleep(wait_sec)
+                    continue
+                cooldown = min(max(retry_after or 180.0, 60.0), 600.0)
+                RUNTIME_STATUS["discord_cooldown_until"] = time.time() + cooldown
+                detail = "Cloudflare/共享IP 429" if is_cf_block else "HTTP 429"
+                err = "Discord 發送失敗 (%s，Retry-After=%s，冷卻 %d 秒)" % (detail, retry_after, int(cooldown))
+                RUNTIME_STATUS["last_discord_status"] = err
+                return False, err
+            err = "Discord 發送失敗: HTTP %s %s" % (exc.code, body.strip()[:120])
+            RUNTIME_STATUS["last_discord_status"] = err
+            return False, err
+        except Exception as exc:
+            err = "Discord 發送失敗: %s" % exc
+            RUNTIME_STATUS["last_discord_status"] = err
+            return False, err
+
+    return False, "Discord 發送失敗: 超過重試次數"
 
 
 def send_telegram(token, chat_id, text):
@@ -183,7 +250,7 @@ def send_telegram(token, chat_id, text):
         return False, "Telegram 發送失敗: %s" % exc
 
 
-def broadcast(post, tier, dc_url, tg_token, tg_chat, part=None):
+def format_post_messages(post, tier, part=None):
     if tier == "B":
         head_dc = "🚨 **錯價/神券警報**【%s】%s" % (post["board"], post["title"])
         head_tg = "🚨 錯價警報【%s】%s" % (post["board"], post["title"])
@@ -200,6 +267,27 @@ def broadcast(post, tier, dc_url, tg_token, tg_chat, part=None):
 
     msg_dc = "\n".join(filter(None, [head_dc, meta, post["url"]]))
     msg_tg = "\n".join(filter(None, [head_tg, meta, post["url"]]))
+    return msg_dc, msg_tg
+
+
+def chunk_messages(messages, max_len=1900, sep="\n\n"):
+    chunks = []
+    current = ""
+    for msg in messages:
+        if not current:
+            current = msg
+        elif len(current) + len(sep) + len(msg) <= max_len:
+            current += sep + msg
+        else:
+            chunks.append(current)
+            current = msg
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def broadcast(post, tier, dc_url, tg_token, tg_chat, part=None):
+    msg_dc, msg_tg = format_post_messages(post, tier, part)
 
     if dc_url:
         ok, err = send_discord(dc_url, msg_dc)
@@ -213,6 +301,7 @@ def broadcast(post, tier, dc_url, tg_token, tg_chat, part=None):
 
 
 def run_once(dc_url, tg_token, tg_chat):
+    global PROCESS_SEEDED
     state = load_state()
     seen_set = set(state["seen"])
 
@@ -227,24 +316,34 @@ def run_once(dc_url, tg_token, tg_chat):
                 ordered_keys.append(post["key"])
                 current_posts.append(post)
 
+    RUNTIME_STATUS["last_check"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    RUNTIME_STATUS["last_posts_count"] = len(current_posts)
+
     if not current_posts:
         return 0
 
     merged = list(dict.fromkeys(list(state["seen"]) + ordered_keys))
     new_state = {"seen": merged[-MAX_SEEN:], "seeded": True}
 
-    if not state["seeded"] and not seen_set:
+    # Render 重啟時本地檔案會退回 Git 舊版 ptt_seen.json，若不先同步會瞬間連發 20 篇撞 429
+    is_cloud = bool(os.environ.get("PORT"))
+    has_overlap = any(k in seen_set for k in ordered_keys)
+    if (not state["seeded"] and not seen_set) or (is_cloud and not PROCESS_SEEDED) or (not has_overlap):
+        PROCESS_SEEDED = True
         save_state(new_state)
-        log("初始化完成：已記錄當前 %d 篇貼文" % len(current_posts))
+        log("啟動初始化完成：已同步當前 %d 篇貼文（略過舊文避免洗版與 429）" % len(current_posts))
         return 0
 
+    PROCESS_SEEDED = True
     new_posts = [p for p in current_posts if p["key"] not in seen_set]
     save_state(new_state)
 
     if not new_posts:
         return 0
 
-    sent = 0
+    tier_a_dc = []
+    tier_a_tg = []
+    tier_b_posts = []
     notified = 0
     for post in new_posts:
         tier = tier_of(post["title"])
@@ -255,17 +354,42 @@ def run_once(dc_url, tg_token, tg_chat):
         notified += 1
 
         if tier == "B":
-            for part in (1, 2, 3):
-                broadcast(post, tier, dc_url, tg_token, tg_chat, part)
-                sent += 1
-                if part < 3:
-                    time.sleep(1.5)
+            tier_b_posts.append(post)
         else:
-            broadcast(post, tier, dc_url, tg_token, tg_chat)
-            sent += 1
-        time.sleep(1)
+            msg_dc, msg_tg = format_post_messages(post, tier)
+            tier_a_dc.append(msg_dc)
+            tier_a_tg.append(msg_tg)
 
-    log("發現 %d 篇新文，已送出 %d 則訊息" % (len(new_posts), sent))
+    sent = 0
+    # 一般新文合併發送，大幅降低 Discord 請求頻率
+    if tier_a_dc and dc_url:
+        for chunk in chunk_messages(tier_a_dc, max_len=1900):
+            ok, err = send_discord(dc_url, chunk)
+            if ok:
+                sent += 1
+            else:
+                log(err)
+            time.sleep(1.5)
+
+    if tier_a_tg and tg_token and tg_chat:
+        for chunk in chunk_messages(tier_a_tg, max_len=3800):
+            ok, err = send_telegram(tg_token, tg_chat, chunk)
+            if ok:
+                sent += 1
+            else:
+                log(err)
+            time.sleep(1.0)
+
+    # 錯價/神券警報維持連發 3 次提醒
+    for post in tier_b_posts:
+        for part in (1, 2, 3):
+            broadcast(post, "B", dc_url, tg_token, tg_chat, part)
+            sent += 1
+            if part < 3:
+                time.sleep(2.5)
+        time.sleep(1.5)
+
+    log("發現 %d 篇新文（符合條件 %d 篇），已送出 %d 則訊息" % (len(new_posts), notified, sent))
     return sent
 
 
@@ -273,7 +397,19 @@ def run_once(dc_url, tg_token, tg_chat):
 
 class RobustHealthHandler(BaseHTTPRequestHandler):
     def _respond(self):
-        msg = b"OK - PTT Bot Alive\n"
+        status_line = (
+            "OK - PTT Bot Alive\n"
+            "started_at: %s\n"
+            "last_check: %s\n"
+            "last_posts: %d\n"
+            "discord: %s\n"
+        ) % (
+            RUNTIME_STATUS["started_at"],
+            RUNTIME_STATUS["last_check"],
+            RUNTIME_STATUS["last_posts_count"],
+            RUNTIME_STATUS["last_discord_status"],
+        )
+        msg = status_line.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(msg)))
